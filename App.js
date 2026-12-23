@@ -336,6 +336,10 @@ export default function App() {
   const capResolve = useRef(null);
   const capReject = useRef(null);
   const capTimer = useRef(null);
+  // Guards against a double-tap on "Get <doc>" firing two OTP requests (each OTP
+  // counts against the portal's daily cap). A ref blocks the second tap in the same
+  // tick, before React re-renders the disabled button.
+  const otpInFlight = useRef(false);
 
   function onCapMessage(e) {
     let m; try { m = JSON.parse(e.nativeEvent.data); } catch { return; }
@@ -562,6 +566,7 @@ export default function App() {
   }
 
   async function getDocument() {
+    if (otpInFlight.current) return;   // one OTP per press — ignore double-taps
     clear();
     const a = parcelArgs();
     if (!a) return;
@@ -569,13 +574,19 @@ export default function App() {
     // EVERY patta starts fresh: the member ticks the Cap box, then a new one-time code
     // (the bridge navigates from the home page and mints a new token). No session is
     // reused — the portal expires them.
+    // Lock BEFORE the first await so a second tap in the same tick cannot fire a
+    // second OTP; busy() disables the button once React re-renders.
+    otpInFlight.current = true;
+    setBusy(true); setStatus("Sending a one-time code…");
     let args;
     try { args = await sendOtp(a); }
     catch (e) {
+      otpInFlight.current = false;
       if (String(e && e.message) === "CAP_CANCELLED") { setBusy(false); setStatus(""); return; }  // member closed the check
       setDetail(describe(e)); setError("Could not send the code right now. Please try again shortly."); setBusy(false); setStatus("");
       return;
     }
+    otpInFlight.current = false;
     pendingFetch.current = args;
     setGOtp(""); setGOtpSent(true); setStatus(""); setBusy(false);
     setScreen("otp");
@@ -823,11 +834,14 @@ export default function App() {
               value={gOtp} onChangeText={setGOtp} maxLength={8} autoCapitalize="none" />
             <Button onPress={gVerify} label="Verify" busy={busy} disabled={!gOtp} />
             <Button onPress={async () => {
+                if (otpInFlight.current) return;   // one OTP per press
                 clear();
                 const base = pendingFetch.current || parcelArgs();
                 if (!base) return;
+                otpInFlight.current = true; setBusy(true);
                 try { pendingFetch.current = await sendOtp(base); setStatus("A new code was sent."); }
-                catch (e) { if (String(e && e.message) === "CAP_CANCELLED") return; setDetail(describe(e)); setError("Could not send the code again."); }
+                catch (e) { if (String(e && e.message) === "CAP_CANCELLED") { otpInFlight.current = false; setBusy(false); return; } setDetail(describe(e)); setError("Could not send the code again."); }
+                otpInFlight.current = false;
                 setBusy(false);
               }}
               label="Send the code again" tone="ghost" disabled={busy} />
