@@ -1,0 +1,360 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head>
+<body>
+<!--
+  esvbridge.html — the eServices gov engine, run inside a HIDDEN WebView whose
+  baseUrl IS https://eservices.tn.gov.in/ , so every fetch below is SAME-ORIGIN.
+
+  WHY A BRIDGE (not a plain RN fetch):
+    - eServices uses a double-submit XSRF (an XSRF-TOKEN cookie that must match an
+      x-xsrf-token header). React Native's native networking strips/ignores a
+      hand-set Cookie header, so the cookie half is unreliable from RN. In a
+      same-origin WebView the browser manages that cookie automatically — we only
+      set the x-xsrf-token header and the matching cookie rides along for free.
+    - The government call therefore leaves from the CUSTOMER'S OWN IP (this WebView
+      runs on their phone), which is the whole point of the customer-IP model.
+
+  PROTOCOL (RN <-> bridge):
+    RN -> bridge:  window.ESV({ id, action, args })   (injected by the app)
+    bridge -> RN:  postMessage(JSON { id, ok, data|error })
+  Actions: 'ping' | 'cascade' | 'getotp' | 'verify' | 'fetch'
+-->
+<script>
+(function () {
+  var ROOT = "https://eservices.tn.gov.in";
+  // Shipped in the portal's own public page JS — not a credential.
+  var SECRET_KEY = "8fJrV9xB2sLz3NeYqWTmDk6AgChPXUoQ";
+
+  function post(obj) {
+    try { window.ReactNativeWebView.postMessage(JSON.stringify(obj)); } catch (e) {}
+  }
+  function stamp() {
+    var ts = String(Date.now());
+    return { ts: ts, nonce: ts + "-" + Math.random().toString(36).slice(2, 13) };
+  }
+  // Same-origin: the XSRF-TOKEN cookie is sent automatically. We keep the token
+  // string only to echo it in the x-xsrf-token header, and the bearer in memory.
+  var SESSION = { jwt: 0, xsrf: "", jwtExp: 0, otpToken: "", menu: 0, captchaKey: "" };
+
+  // The bearer lives ~1 hour. Read its exp so ready() can re-auth before it dies —
+  // otherwise a long-open app keeps sending a stale token and every call (even the
+  // cascade) comes back empty, which reads as "could not load the district list".
+  function jwtExp(t) {
+    try {
+      var p = t.split(".")[1].replace(/-/g, "+").replace(/_/g, "/");
+      var pad = p.length % 4 ? 4 - (p.length % 4) : 0;
+      var j = JSON.parse(atob(p + "====".slice(0, pad)));
+      return (j.exp || 0) * 1000;
+    } catch (e) { return 0; }
+  }
+
+  function csrf() {
+    return fetch(ROOT + "/csrf/", { credentials: "include", headers: { accept: "*/*" } })
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (!j || !j.token) throw new Error("no csrf token");
+        SESSION.xsrf = j.token;
+        // On Android loadDataWithBaseURL the Set-Cookie from /csrf/ does not always
+        // round-trip, so set the (non-httpOnly) XSRF-TOKEN cookie ourselves — the
+        // double-submit then matches even when the auto cookie jar misses it.
+        try { document.cookie = "XSRF-TOKEN=" + j.token + "; path=/"; } catch (e) {}
+        return j.token;
+      });
+  }
+  function auth() {
+    return fetch(ROOT + "/api/auth/token", { credentials: "include", headers: { accept: "*/*", secretkey: SECRET_KEY } })
+      .then(function (r) { return r.text().then(function (t) { return { status: r.status, t: t }; }); })
+      .then(function (x) {
+        var j; try { j = JSON.parse(x.t); } catch (e) { throw new Error("auth HTTP " + x.status + " " + String(x.t).slice(0, 60)); }
+        if (!j.token) throw new Error("auth HTTP " + x.status + " " + (j.message || "no token"));
+        SESSION.jwt = j.token; SESSION.jwtExp = jwtExp(j.token); return j.token;
+      });
+  }
+  // Ensure a LIVE bearer (re-auth if missing or within 60s of expiry); refresh the
+  // xsrf before each call (the portal does too).
+  function ready() {
+    var fresh = SESSION.jwt && SESSION.jwtExp && Date.now() < SESSION.jwtExp - 60000;
+    var p = fresh ? Promise.resolve() : auth();
+    return p.then(function () { return csrf(); });
+  }
+
+  // "NAVIGATE FROM THE HOME PAGE." The portal binds each document action to a menu the
+  // citizen opened from the home page: GET api/menu/open?id=N sets a server-side context.
+  // Without it the Patta/Chitta fetch is rejected as not-from-the-page (surfaced as a
+  // misleading "Invalid captcha"/403 — the arithmetic captcha itself belongs to the
+  // separate "View Patta Order Copy" flow, NOT to this one). Open the matching menu once
+  // per document type: View Patta/Chitta/FMB = 1, A-Register = 2, TSLR Extract = 6.
+  function menuId(ft) { return ft === "Areg" ? 2 : ft === "TSLR" ? 6 : 1; }
+  function ensureMenu(ft) {
+    var id = menuId(ft || "Chitta");
+    if (SESSION.menu === id) return Promise.resolve();
+    return fetch(ROOT + "/api/menu/open?id=" + id, { credentials: "include", headers: { accept: "*/*" } })
+      .then(function (r) { return r.text().then(function (t) { try { return JSON.parse(t); } catch (e) { return null; } }); })
+      .then(function (j) { if (j && j.statusCode) SESSION.menu = id; });
+  }
+  // Prep for a document operation: live bearer -> correct menu context -> fresh xsrf.
+  // The portal refreshes the csrf AFTER opening the menu, so csrf comes last.
+  function prep(ft) {
+    var needAuth = !(SESSION.jwt && SESSION.jwtExp && Date.now() < SESSION.jwtExp - 60000);
+    var p = needAuth ? auth() : Promise.resolve();
+    return p.then(function () { return ensureMenu(ft); }).then(function () { return csrf(); });
+  }
+  // A FRESH "visit from the landing page" for a NEW document request. The patta page /
+  // its token EXPIRE if you linger, and the portal requires EVERY new patta to come
+  // from the home page — so this forces a brand-new bearer AND re-opens the menu (not
+  // the cached one), then a fresh xsrf. Called at the start of each OTP request so a
+  // second patta never rides a stale session ("invalid page + token expired").
+  function navigateFromHome(ft) {
+    SESSION.jwt = 0; SESSION.jwtExp = 0; SESSION.menu = 0; SESSION.otpToken = "";
+    return auth().then(function () { return ensureMenu(ft); }).then(function () { return csrf(); });
+  }
+  function hdrs(ts, nonce, extra, bearer) {
+    var h = {
+      accept: "*/*",
+      authorization: "Bearer " + (bearer || SESSION.jwt),
+      "x-xsrf-token": SESSION.xsrf,
+      "x-requested-with": "XMLHttpRequest",
+      nonce: nonce, timestamp: ts,
+    };
+    if (extra) for (var k in extra) h[k] = extra[k];
+    return h;
+  }
+  function form(fields) {
+    var fd = new FormData();
+    for (var k in fields) fd.append(k, fields[k] == null ? "" : String(fields[k]));
+    return fd;
+  }
+
+  // POST /api/data — the cascade (districts/taluks/villages/subdivs; urban wards/blocks/towns).
+  function cascade(fields) {
+    return prep(fields.form_type).then(function () {
+      var s = stamp();
+      var body = {};
+      for (var k in fields) body[k] = fields[k];
+      body.lang = "en"; body.timestamp = s.ts; body.nonce = s.nonce;
+      return fetch(ROOT + "/api/data", { method: "POST", credentials: "include", headers: hdrs(s.ts, s.nonce), body: form(body) })
+        .then(function (r) { return r.text().then(function (t) { return { status: r.status, t: t }; }); })
+        .then(function (x) {
+          var j; try { j = JSON.parse(x.t); } catch (e) { throw new Error("cascade HTTP " + x.status + " " + String(x.t).slice(0, 60)); }
+          if (x.status !== 200 || j.statusCode === false) throw new Error("cascade HTTP " + x.status + " " + ((j && j.message) || String(x.t).slice(0, 60)));
+          return j.data;
+        });
+    });
+  }
+
+  // Each document type is a different government "action" — the OTP is bound to it,
+  // so getotp AND VerifyOtp must carry the matching action_id or the code reads as
+  // "invalid otp" when the document is fetched. (Verified against the portal's HAR.)
+  function actionId(ft) { return ft === "Areg" ? "AC02" : ft === "TSLR" ? "AC04" : "AC01"; }
+
+  // POST /api/auth/otp-token — the portal changed its OTP auth model (2026-12): the
+  // general bearer is no longer accepted at /api/getotp or /api/VerifyOtp. First mint
+  // a per-mobile OTP token (validates the number) and send IT as the bearer on both.
+  // Without this step both reply 401 {message:"OTP token required or expired"}.
+  // CAP (2026-12): the portal added a Cap checkbox (capjs, trycap.dev) in FRONT of
+  // the OTP step. The member ticks it, the widget returns a redeem token
+  // (sitekey:id:secret), and the portal sends it to /api/auth/otp-token under the
+  // field `capToken` — and ONLY there (getotp carries no cap token). Field name +
+  // placement confirmed against the live portal's captured flow (HAR, 2026-12-18).
+  function capFields(tok) { return tok ? { capToken: tok } : {}; }
+  // Strip tags/whitespace from an HTML error body so the surfaced reason is readable
+  // (e.g. a WAF/403 page "<h3>You are not authorized</h3>" -> "You are not authorized").
+  function bodySnippet(t) { return String(t || "").replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim().slice(0, 180); }
+  function mintOtpToken(mobile, capTok) {
+    var s = stamp();
+    var mb = { timestamp: s.ts, nonce: s.nonce, mobileno: mobile };
+    var cf = capFields(capTok); for (var k in cf) mb[k] = cf[k];
+    return fetch(ROOT + "/api/auth/otp-token", { method: "POST", credentials: "include",
+        headers: hdrs(s.ts, s.nonce), body: form(mb) })
+      .then(function (r) { return r.text().then(function (t) { return { status: r.status, t: t }; }); })
+      .then(function (x) {
+        var j; try { j = JSON.parse(x.t); } catch (e) { throw new Error("otp-token HTTP " + x.status + ": " + bodySnippet(x.t)); }
+        if (!j || j.statusCode !== true || !j.data || !j.data.otpToken) throw new Error((j && j.message) || "could not start the OTP");
+        SESSION.otpToken = j.data.otpToken; return j.data.otpToken;
+      });
+  }
+
+  // POST /api/getotp — OTP to the CUSTOMER'S number, bound to this parcel + action.
+  function getotp(a) {
+    return navigateFromHome(a.formtype).then(function () { return mintOtpToken(a.mobile, a.capToken); }).then(function (otpTok) {
+      var s = stamp();
+      var ft = a.formtype || "Chitta";
+      var b;
+      if (ft === "TSLR") {
+        // Town-level OTP: the portal sends it with no survey/subdiv/ward/block.
+        b = { timestamp: s.ts, nonce: s.nonce, dist: a.dist, tlk: a.tlk, vill: a.vill,
+              sur: "", sub: "", mobileno: a.mobile, action_id: "AC04", lang: "en", formtype: "TSLR" };
+      } else {
+        b = { timestamp: s.ts, nonce: s.nonce, dist: a.dist, tlk: a.tlk, vill: a.vill, sur: a.sur,
+              sub: a.sub, mobileno: a.mobile, action_id: actionId(ft), lang: "en", formtype: ft };
+      }
+      // No capToken here — the live portal sends it only to otp-token (above), not getotp.
+      return fetch(ROOT + "/api/getotp", { method: "POST", credentials: "include", headers: hdrs(s.ts, s.nonce, null, otpTok), body: form(b) })
+        .then(function (r) { return r.text().then(function (t) { return { status: r.status, t: t }; }); })
+        .then(function (x) {
+          var j; try { j = JSON.parse(x.t); } catch (e) { throw new Error("getotp HTTP " + x.status + ": " + bodySnippet(x.t)); }
+          if (!j || j.statusCode !== true) throw new Error((j && j.message) || "otp failed");
+          return { ok: true, message: j.message };
+        });
+    });
+  }
+
+  // POST /api/VerifyOtp — confirm the code the customer entered (same action_id).
+  function verify(a) {
+    return prep(a.formtype).then(function () {
+      var s = stamp();
+      var b = { timestamp: s.ts, nonce: s.nonce, mobileno: a.mobile, otp_no: a.otp, action_id: actionId(a.formtype || "Chitta") };
+      return fetch(ROOT + "/api/VerifyOtp", { method: "POST", credentials: "include", headers: hdrs(s.ts, s.nonce, null, SESSION.otpToken), body: form(b) })
+        .then(function (r) { return r.json(); })
+        .then(function (j) {
+          var okFlag = j && j.statusCode === true && j.data && String(j.data.verifyStatus) === "true";
+          if (!okFlag) throw new Error((j && j.message) || "that code did not match");
+          return { ok: true };
+        });
+    });
+  }
+
+  // POST /api/CaptchaArith — the "Security Verification" arithmetic image (e.g. "20 - ? = 10").
+  // Required for the Patta/Chitta/A-Reg/TSLR fetch (confirmed live: VerifyOtp -> CaptchaArith
+  // -> getLandDetails, 2026-12-03). Returns a base64 PNG the human must read; the answer is
+  // sent as `captcha` and this `identifier` as `identifier` on getLandDetails. We never solve
+  // it — the app shows the image and the member types the answer. Reuses the live session
+  // (same menu/token from getotp) — do NOT re-navigate here or the OTP is lost.
+  function loadCaptcha() {
+    return ready().then(function () {
+      var s = stamp();
+      var identifier = "status_captcha_" + Date.now();
+      return fetch(ROOT + "/api/CaptchaArith", { method: "POST", credentials: "include",
+          headers: hdrs(s.ts, s.nonce), body: form({ timestamp: s.ts, nonce: s.nonce, identifier: identifier }) })
+        .then(function (r) { return r.json(); })
+        .then(function (j) {
+          var data = (j && j.data) || {};
+          if (!j || j.statusCode !== true || !data.statusCode) throw new Error((j && j.message) || "could not load the security check");
+          SESSION.captchaKey = data.captchaKey || identifier;
+          return { img: data.statusCode, key: SESSION.captchaKey };
+        });
+    });
+  }
+
+  // POST /api/getLandDetails — the document itself, as HTML. The OTP is replayed as
+  // `ono`. Each form type has its OWN lean payload (verified against the portal's
+  // HAR): extra fields (opt_type/pattano/name) make the server return an EMPTY body,
+  // so we send exactly what each document expects and nothing more.
+  //
+  // CAPTCHA (2026-12): the portal's survey-wise View Patta/Chitta/A-Register/TSLR
+  // flows (menu id 1/2/6 -> AC01/AC02/AC04) keep #captcha_part HIDDEN and submit
+  // `captcha` + `identifier` as EMPTY strings — there is no puzzle to solve on these
+  // flows. The field is still REQUIRED to be present: omit it and the server replies
+  // "Invalid captcha". So every payload carries captcha:"" and identifier:"".
+  function fetchDoc(a) {
+    return prep(a.formtype).then(function () {
+      var s = stamp();
+      var ft = a.formtype || "Chitta";
+      var cap = { captcha: a.captcha || "", identifier: a.identifier || SESSION.captchaKey || "" };
+      var payload;
+      if (ft === "Areg") {
+        payload = { district: a.dist, taluk: a.tlk, village: a.vill, ltype: a.ltype || "R",
+          survey: a.sur, subdiv: a.sub, formtype: "Areg", lang: "en", ono: a.otp, mobileno: a.mobile,
+          captcha: cap.captcha, identifier: cap.identifier };
+      } else if (ft === "TSLR") {
+        payload = { district: a.dist, taluk: a.tlk, village: a.vill, ward: a.ward, block: a.block,
+          survey: a.sur, subdiv: a.sub, formtype: "TSLR", reg_flag: "-", lang: "en", ono: a.otp, mobileno: a.mobile,
+          captcha: cap.captcha, identifier: cap.identifier };
+      } else {
+        payload = { district: a.dist, taluk: a.tlk, village: a.vill, ltype: a.ltype || "R",
+          opt_type: a.optType || "sur", survey: a.sur, subdiv: a.sub, pattano: a.pattano || null,
+          name: a.name || "", formtype: "Chitta", lang: "en", ono: a.otp, mobileno: a.mobile,
+          captcha: cap.captcha, identifier: cap.identifier };
+      }
+      return fetch(ROOT + "/api/getLandDetails", {
+        method: "POST", credentials: "include",
+        headers: hdrs(s.ts, s.nonce, { "content-type": "application/json" }),
+        body: JSON.stringify(payload),
+      }).then(function (r) { return r.text().then(function (t) { return { status: r.status, t: t }; }); })
+        .then(function (x) {
+          var isDoc = /<html|<!DOCTYPE/i.test(x.t);
+          if (x.status !== 200 || !isDoc) {
+            var msg = "could not prepare the document";
+            try { var j = JSON.parse(x.t); if (j && j.message) msg = j.message; } catch (e) {}
+            throw new Error(msg);
+          }
+          var fmb = extractFmb(x.t);     // read the FMB map id BEFORE freeze strips it
+          var frozen = freeze(x.t);
+          // Fetch the OFFICIAL PDF now, while this session is live, so the member's
+          // saved copy never needs the portal again (no stale-page guard, ever).
+          return generatePdf(frozen, fmb).then(function (pdf) {
+            return { ok: true, html: frozen, pdf: pdf, fmb: fmb };
+          });
+        });
+    });
+  }
+
+  // The hidden #fmbUrl input carries the FMB map id the PDF service needs. Read it
+  // off the raw document before freeze() removes it. Empty when the record has none.
+  function extractFmb(html) {
+    try {
+      var m = /id="fmbUrl"[^>]*value="([^"]*)"/i.exec(html);
+      return (m && m[1]) || "";
+    } catch (e) { return ""; }
+  }
+
+  // POST /api/generatePdf — the portal's own print service. It takes the document
+  // HTML (body) plus the FMB map id (query) and returns a base64 %PDF. It needs only
+  // a live Bearer+XSRF session (no OTP), so we call it right after getLandDetails.
+  // Returns the base64 string, or null on any failure (the app then keeps the HTML).
+  function generatePdf(html, fmb) {
+    return ready().then(function () {
+      var s = stamp();
+      var url = ROOT + "/api/generatePdf?fmbUrl=" + encodeURIComponent(fmb || "") + "&mid=1";
+      return fetch(url, {
+        method: "POST", credentials: "include",
+        headers: hdrs(s.ts, s.nonce, { "content-type": "text/html" }),
+        body: html,
+      }).then(function (r) { return r.text(); })
+        .then(function (t) {
+          t = String(t || "").trim();
+          return /^JVBER/.test(t) ? t : null;   // base64 of "%PDF"
+        });
+    }).catch(function () { return null; });
+  }
+
+  // FREEZE the fetched document into a static snapshot. The government HTML embeds
+  // a live "Print PDF" control (onclick -> fetch auth/token + POST data/generatePdf)
+  // and hidden inputs holding the portal base URL. Once this session dies, that
+  // control hits the portal and gets the "navigate from the home page" guard — so a
+  // stale page that is refreshed looks broken. We strip exactly what the portal's
+  // OWN pdf generator strips (.exclude-pdf) plus every <script> and the portal-url
+  // inputs, leaving only the static patta/chitta table. The stored copy then
+  // re-renders forever with zero portal calls — no session, no guard.
+  function freeze(html) {
+    try {
+      var d = new DOMParser().parseFromString(html, "text/html");
+      var kill = d.querySelectorAll("script, .exclude-pdf, #printulr, #fmbUrl");
+      for (var i = 0; i < kill.length; i++) {
+        if (kill[i].parentNode) kill[i].parentNode.removeChild(kill[i]);
+      }
+      return "<!doctype html>\n" + d.documentElement.outerHTML;
+    } catch (e) { return html; }
+  }
+
+  // The one entry point the app injects against.
+  window.ESV = function (req) {
+    var id = req.id, action = req.action, args = req.args || {};
+    var run;
+    if (action === "ping") run = ready().then(function () { return { ok: true }; });
+    else if (action === "cascade") run = cascade(args).then(function (d) { return d; });
+    else if (action === "getotp") run = getotp(args);
+    else if (action === "verify") run = verify(args);
+    else if (action === "captcha") run = loadCaptcha();
+    else if (action === "fetch") run = fetchDoc(args);
+    else run = Promise.reject(new Error("unknown action " + action));
+    run.then(function (data) { post({ id: id, ok: true, data: data }); })
+       .catch(function (e) { post({ id: id, ok: false, error: String((e && e.message) || e) }); });
+  };
+
+  post({ ready: true });
+})();
+</script>
+</body>
+</html>

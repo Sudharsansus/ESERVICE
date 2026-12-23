@@ -1,0 +1,19 @@
+{
+  "expo": {
+    "name": "MPQR eServices",
+    "slug": "mpqr-eservices-poc",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "icon": "./assets/icon.png",
+    "userInterfaceStyle": "light",
+    "ios": {
+      "supportsTablet": true,
+      "infoPlist": { "NSAllowsArbitraryLoads": true }
+    },
+    "android": {
+      "package": "com.mpqr.eservicespoc",
+      "permissions": ["INTERNET"]
+    },
+    "web": { "favicon": "./assets/favicon.png" }
+  }
+}

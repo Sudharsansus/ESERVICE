@@ -1,0 +1,70 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=4,user-scalable=yes">
+<style>
+  html,body{margin:0;padding:0;background:#525659;-webkit-text-size-adjust:100%}
+  #pages{padding:10px 8px 28px;display:flex;flex-direction:column;align-items:center;gap:10px}
+  canvas{max-width:100%;height:auto;background:#fff;border-radius:4px;box-shadow:0 2px 10px rgba(0,0,0,.35)}
+  #msg{color:#E2E8F0;font:14px -apple-system,system-ui,sans-serif;text-align:center;padding:40px 24px;line-height:1.6}
+</style>
+</head>
+<body>
+<div id="msg">Opening the document…</div>
+<div id="pages"></div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+<script>
+/* IN-APP DOCUMENT VIEWER.
+ * The member's document is rendered HERE, inside the app — it is never handed to
+ * the system browser or any external viewer. RN injects the PDF as base64 from
+ * the app's own private file; nothing is fetched from our servers to draw it.
+ *
+ * pdf.js v3 UMD so it runs on older Android System WebViews. If the worker will
+ * not start, pdf.js falls back to rendering on the main thread by itself, so a
+ * blocked worker degrades to "slower", never to "blank".
+ */
+var msg = document.getElementById("msg"), pages = document.getElementById("pages");
+function post(o){ try { window.ReactNativeWebView && window.ReactNativeWebView.postMessage(JSON.stringify(o)); } catch(e){} }
+function fail(t){ msg.textContent = t; post({ error: t }); }
+
+function b64ToBytes(b64){
+  var s = atob(b64), a = new Uint8Array(s.length);
+  for (var i = 0; i < s.length; i++) a[i] = s.charCodeAt(i);
+  return a;
+}
+
+window.__show = function(b64){
+  try {
+    if (!window.pdfjsLib) { fail("Could not open the document on this device."); return; }
+    pdfjsLib.GlobalWorkerOptions.workerSrc = "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js";
+    pages.innerHTML = ""; msg.textContent = "Opening the document…";
+    pdfjsLib.getDocument({ data: b64ToBytes(b64) }).promise.then(function(pdf){
+      msg.style.display = "none";
+      // Render at the device's own pixel ratio so the sheet is sharp, capped so a
+      // many-page document cannot exhaust canvas memory on a cheap phone.
+      var dpr = Math.min(window.devicePixelRatio || 1, 2);
+      var width = Math.max(320, document.documentElement.clientWidth - 16);
+      var chain = Promise.resolve();
+      for (var n = 1; n <= pdf.numPages; n++) (function(n){
+        chain = chain.then(function(){
+          return pdf.getPage(n).then(function(page){
+            var base = page.getViewport({ scale: 1 });
+            var vp = page.getViewport({ scale: (width / base.width) * dpr });
+            var c = document.createElement("canvas");
+            c.width = vp.width; c.height = vp.height;
+            c.style.width = width + "px";
+            pages.appendChild(c);
+            return page.render({ canvasContext: c.getContext("2d"), viewport: vp }).promise;
+          });
+        });
+      })(n);
+      chain.then(function(){ post({ shown: true, pages: pdf.numPages }); })
+           .catch(function(e){ fail("Could not display this document."); });
+    }).catch(function(e){ fail("Could not open this document."); });
+  } catch (e) { fail("Could not open this document."); }
+};
+post({ ready: true });
+</script>
+</body>
+</html>

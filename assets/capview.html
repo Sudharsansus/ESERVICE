@@ -1,0 +1,81 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<style>
+  :root { --blue:#0675FF; --ink:#0F172A; --muted:#64748B; --soft:#EFE9FF; --line:#E5E7EB; }
+  html,body { margin:0; height:100%; }
+  body { font-family:-apple-system,system-ui,"Segoe UI",Roboto,sans-serif; background:#fff; color:var(--ink);
+         display:flex; flex-direction:column; align-items:center; justify-content:center;
+         padding:28px 24px; box-sizing:border-box; -webkit-text-size-adjust:100%; }
+  .card { width:100%; max-width:420px; text-align:center; }
+  h2 { font-size:19px; font-weight:600; margin:0 0 8px; }
+  p  { font-size:14px; line-height:1.55; color:var(--muted); margin:0 0 24px; }
+  #wrap { display:flex; justify-content:center; min-height:78px; }
+  .hint { font-size:12.5px; line-height:1.4; color:#94A3B8; margin-top:20px; min-height:18px; }
+  .hint.err { color:#B91C1C; }
+  /* capjs widget theming to match the app's lavender card + blue accent */
+  cap-widget {
+    --cap-background:var(--soft);
+    --cap-border-color:var(--line);
+    --cap-border-radius:12px;
+    --cap-color:var(--ink);
+    --cap-checkbox-border:2px solid #C7B9F2;
+    --cap-spinner-color:var(--blue);
+    --cap-widget-width:300px;
+  }
+</style>
+</head>
+<body>
+  <div class="card">
+    <h2>Quick security check</h2>
+    <p>Tap the box below to confirm you’re a person. This keeps the land-records service safe for everyone — it only takes a second.</p>
+    <div id="wrap"></div>
+    <div class="hint" id="hint"></div>
+  </div>
+
+  <!-- capjs standalone browser widget (defines &lt;cap-widget&gt;). Pinned to the latest
+       published release. The site key is the last path segment of the endpoint. -->
+  <script src="https://cdn.jsdelivr.net/npm/cap-widget@0.1.68"></script>
+  <script>
+    // The portal's Cap instance. Endpoint = instance URL + site key, trailing slash.
+    // If the token is ever rejected, this is the ONE line to re-point.
+    var CAP_ENDPOINT = "https://forms.landreforms.tn.gov.in/a319f0a79e/";
+
+    function post(o) { try { window.ReactNativeWebView.postMessage(JSON.stringify(o)); } catch (e) {} }
+    function hint(t, isErr) { var h = document.getElementById("hint"); h.textContent = t || ""; h.className = "hint" + (isErr ? " err" : ""); }
+
+    // (Re)arm a FRESH widget. Cap tokens are single-use and expire (~2h), so every
+    // time the member reaches this step we tear down any old widget and build a new
+    // one — RN calls window.__capRender() on each open, and we also render once now.
+    function render() {
+      var wrap = document.getElementById("wrap");
+      wrap.innerHTML = "";
+      hint("");
+      var el = document.createElement("cap-widget");
+      el.id = "cap";
+      el.setAttribute("data-cap-api-endpoint", CAP_ENDPOINT);
+      el.addEventListener("solve", function (e) {
+        var t = e.detail && e.detail.token;
+        if (t) { hint("Verified ✓"); post({ token: t }); }
+      });
+      el.addEventListener("progress", function (e) {
+        var p = e.detail && e.detail.progress;
+        if (typeof p === "number" && p > 0 && p < 100) hint("Checking… " + Math.round(p) + "%");
+      });
+      el.addEventListener("error", function (e) {
+        var d = e.detail || {};
+        hint("Could not verify — tap the box to try again.", true);
+        post({ error: d.code || "error", message: d.message || "" });
+      });
+      el.addEventListener("reset", function () { post({ reset: true }); });
+      wrap.appendChild(el);
+    }
+
+    window.__capRender = render;
+    render();
+    post({ ready: true });
+  </script>
+</body>
+</html>
