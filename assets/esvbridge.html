@@ -353,69 +353,6 @@
        .catch(function (e) { post({ id: id, ok: false, error: String((e && e.message) || e) }); });
   };
 
-
-  /* ------------------------------------------------------------------ *
-   * Cap auto-solve (2026-12). The portal's Cap widget (capjs / trycap.dev)
-   * renders <cap-widget> in the TOP document of THIS bridge page when the
-   * portal serves a Cap challenge page here. We poll for it, try solve()
-   * (or a button click), and post the redeem token back to RN as
-   * {type:'CAP_TOKEN'} / {type:'CAP_ERROR'}. The manual capview.html
-   * overlay remains the fallback — RN shows it on CAP_ERROR.
-   * NOTE: <cap-widget> is NOT inside an iframe on this portal (verified
-   * against the live page structure), so iframeSelector stays null.
-   * ------------------------------------------------------------------ */
-  (function(){
-    var C = { widgetSelector: 'cap-widget', iframeSelector: null, pollMs: 300, timeoutMs: 60000 };
-    function getRoot() {
-      if (C.iframeSelector) {
-        var f = document.querySelector(C.iframeSelector);
-        try { if (f && f.contentDocument) return f.contentDocument; } catch (e) {}
-      }
-      return document;
-    }
-    function postCap(p) {
-      var s = JSON.stringify(p);
-      if (window.ReactNativeWebView && window.ReactNativeWebView.postMessage) window.ReactNativeWebView.postMessage(s);
-      else if (window.EsvBridge && window.EsvBridge.postMessage) window.EsvBridge.postMessage(s);
-      else console.log('[esvbridge] ' + s);
-    }
-    function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
-    async function tryOnce(w) {
-      if (typeof w.solve === 'function') {
-        try { var r = await w.solve(); var t = (r && r.token) || w.token || null; if (t) return t; } catch (e) {}
-      }
-      var root = w.shadowRoot || w;
-      var b = root.querySelector('button') || root.querySelector('[role="button"]');
-      if (b) { b.click(); await sleep(1500); var t2 = w.token || (w.getAttribute && w.getAttribute('data-token')); if (t2) return t2; }
-      return null;
-    }
-    async function solve() {
-      var start = Date.now(), w = null;
-      while (Date.now() - start < C.timeoutMs) {
-        w = getRoot().querySelector(C.widgetSelector);
-        if (w) break;
-        await sleep(C.pollMs);
-      }
-      if (!w) { postCap({ type: 'CAP_ERROR', reason: 'widget_not_found' }); return; }
-      var t = await tryOnce(w);
-      if (t) { postCap({ type: 'CAP_TOKEN', token: t }); return; }
-      for (var i = 0; i < 2 && Date.now() - start < C.timeoutMs; i++) {
-        await sleep(1200);
-        t = await tryOnce(w);
-        if (t) { postCap({ type: 'CAP_TOKEN', token: t }); return; }
-      }
-      postCap({ type: 'CAP_ERROR', reason: 'timeout' });
-    }
-    function start() {
-      solve();
-      var mo = new MutationObserver(function () {
-        if (getRoot().querySelector(C.widgetSelector)) { mo.disconnect(); solve(); }
-      });
-      try { mo.observe(document.documentElement, { childList: true, subtree: true }); } catch (e) {}
-    }
-    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start); else start();
-  })();
-
   post({ ready: true });
 })();
 </script>
