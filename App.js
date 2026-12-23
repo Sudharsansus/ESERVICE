@@ -380,7 +380,24 @@ export default function App() {
 
   function onCapMessage(e) {
     let m; try { m = JSON.parse(e.nativeEvent.data); } catch { return; }
-    if (m.ready) { if (capRef.current) capRef.current.injectJavaScript("window.__capRender&&window.__capRender();true;"); return; }
+    if (m.ready) {
+      if (capRef.current) capRef.current.injectJavaScript(`
+        window.__capRender && window.__capRender();
+        setTimeout(function () {
+          var w = document.querySelector('cap-widget');
+          if (!w) return;
+          if (typeof w.solve === 'function') {
+            w.solve().catch(function(){});
+            return;
+          }
+          var root = w.shadowRoot || w;
+          var b = root.querySelector('button') || root.querySelector('[role="button"]');
+          if (b) b.click();
+        }, 600);
+        true;
+      `);
+      return;
+    }
     if (m.token) {
       const r = capResolve.current;
       capResolve.current = null; capReject.current = null;
