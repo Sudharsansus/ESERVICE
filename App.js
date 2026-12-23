@@ -335,6 +335,7 @@ export default function App() {
   const [capVisible, setCapVisible] = useState(false);
   const capResolve = useRef(null);
   const capReject = useRef(null);
+  const capTimer = useRef(null);
 
   function onCapMessage(e) {
     let m; try { m = JSON.parse(e.nativeEvent.data); } catch { return; }
@@ -361,6 +362,7 @@ export default function App() {
     if (m.token) {
       const r = capResolve.current;
       capResolve.current = null; capReject.current = null;
+      if (capTimer.current) { clearTimeout(capTimer.current); capTimer.current = null; }
       setCapVisible(false);
       if (r) r(m.token);
       return;
@@ -369,12 +371,26 @@ export default function App() {
   }
 
   // Open the Cap modal and resolve with a token once the member ticks the box.
+  // Mount the HIDDEN Cap engine; it auto-solves on ready (see onCapMessage) and posts
+  // a token back. The widget never appears on screen. Safety net: if no token comes
+  // back in time, reject so the flow surfaces a retry instead of spinning forever.
   function solveCap() {
-    return new Promise((resolve, reject) => { capResolve.current = resolve; capReject.current = reject; setCapVisible(true); });
+    return new Promise((resolve, reject) => {
+      capResolve.current = resolve; capReject.current = reject;
+      setCapVisible(true);
+      if (capTimer.current) clearTimeout(capTimer.current);
+      capTimer.current = setTimeout(() => {
+        const rj = capReject.current;
+        capResolve.current = null; capReject.current = null; capTimer.current = null;
+        setCapVisible(false);
+        if (rj) rj(new Error("CAP_TIMEOUT"));
+      }, 30000);
+    });
   }
   function cancelCap() {
     const rj = capReject.current;
     capResolve.current = null; capReject.current = null;
+    if (capTimer.current) { clearTimeout(capTimer.current); capTimer.current = null; }
     setCapVisible(false);
     if (rj) rj(new Error("CAP_CANCELLED"));
   }
@@ -867,28 +883,25 @@ export default function App() {
         </View>
       )}
 
-      {/* ---- the Cap check (member ticks the box, on their own device + IP) ---- */}
-      <Modal visible={capVisible} animationType="slide" onRequestClose={cancelCap}>
-        <SafeAreaView style={{ flex: 1, backgroundColor: "#fff" }}>
-          <View style={s.capHead}>
-            <TouchableOpacity onPress={cancelCap} style={s.backBtn} accessibilityRole="button" accessibilityLabel="Cancel">
-              <Text style={{ fontSize: 22, color: C.ink }}>✕</Text>
-            </TouchableOpacity>
-            <Text style={s.capHeadTitle} numberOfLines={1}>Quick security check</Text>
-          </View>
-          {capVisible ? (
-            <WebView
-              ref={capRef}
-              source={{ html: CAPVIEW_HTML, baseUrl: "https://forms.landreforms.tn.gov.in/" }}
-              originWhitelist={["*"]} onMessage={onCapMessage}
-              javaScriptEnabled domStorageEnabled sharedCookiesEnabled thirdPartyCookiesEnabled
-              setSupportMultipleWindows={false}
-              javaScriptCanOpenWindowsAutomatically={false}
-              style={{ flex: 1, backgroundColor: "#fff" }}
-            />
-          ) : null}
-        </SafeAreaView>
-      </Modal>
+      {/* ---- the Cap check: runs HIDDEN and auto-solves in the background (on the
+           member's own device + IP). The widget is never shown — it is mounted
+           off-screen (0×0, behind everything) only while a token is being obtained. ---- */}
+      {capVisible ? (
+        <View
+          pointerEvents="none"
+          style={{ position: "absolute", width: 1, height: 1, left: -1000, top: -1000, opacity: 0 }}
+        >
+          <WebView
+            ref={capRef}
+            source={{ html: CAPVIEW_HTML, baseUrl: "https://forms.landreforms.tn.gov.in/" }}
+            originWhitelist={["*"]} onMessage={onCapMessage}
+            javaScriptEnabled domStorageEnabled sharedCookiesEnabled thirdPartyCookiesEnabled
+            setSupportMultipleWindows={false}
+            javaScriptCanOpenWindowsAutomatically={false}
+            style={{ width: 1, height: 1, backgroundColor: "transparent" }}
+          />
+        </View>
+      ) : null}
 
       {/* ---- in-app HTML document viewer ---- */}
       <Modal visible={!!viewing} animationType="slide" onRequestClose={() => setViewing(null)}>

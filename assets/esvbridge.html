@@ -304,7 +304,7 @@
   // a live Bearer+XSRF session (no OTP), so we call it right after getLandDetails.
   // Returns the base64 string, or null on any failure (the app then keeps the HTML).
   function generatePdf(html, fmb) {
-    return ready().then(function () {
+    var run = ready().then(function () {
       var s = stamp();
       var url = ROOT + "/api/generatePdf?fmbUrl=" + encodeURIComponent(fmb || "") + "&mid=1";
       return fetch(url, {
@@ -317,6 +317,10 @@
           return /^JVBER/.test(t) ? t : null;   // base64 of "%PDF"
         });
     }).catch(function () { return null; });
+    // The PDF service can stall; never let it hang the whole fetch. Cap it and fall
+    // back to the frozen HTML (the member still gets their document).
+    var to = new Promise(function (res) { setTimeout(function () { res(null); }, 18000); });
+    return Promise.race([run, to]);
   }
 
   // FREEZE the fetched document into a static snapshot. The government HTML embeds
