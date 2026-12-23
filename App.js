@@ -335,6 +335,27 @@ export default function App() {
   function onBridgeMessage(e) {
     let m; try { m = JSON.parse(e.nativeEvent.data); } catch { return; }
     if (m.ready) { bridgeReadyRef.current = true; setBridgeReady(true); return; }
+    // Cap auto-solve results from esvbridge.html (2026-12). CAP_TOKEN carries the
+    // redeem token the portal's /api/auth/otp-token expects under `capToken`;
+    // CAP_ERROR means auto-solve failed -> fall back to the manual widget overlay.
+    if (m.type === "CAP_TOKEN" && m.token) {
+      const r = capResolve.current;
+      capResolve.current = null; capReject.current = null;
+      setCapVisible(false);
+      if (r) r(m.token);
+      return;
+    }
+    if (m.type === "CAP_ERROR") {
+      // Auto-solve failed (widget_not_found / timeout). Keep the manual path:
+      // if a solveCap() is already pending, surface the manual overlay; otherwise
+      // remember the failure so the next solveCap() opens the overlay directly.
+      if (capResolve.current) {
+        setCapVisible(true);
+      } else {
+        capAutoFailed.current = true;
+      }
+      return;
+    }
     const pr = pending.current[m.id];
     if (!pr) return;
     delete pending.current[m.id];
@@ -355,6 +376,7 @@ export default function App() {
   const [capVisible, setCapVisible] = useState(false);
   const capResolve = useRef(null);
   const capReject = useRef(null);
+  const capAutoFailed = useRef(false);
 
   function onCapMessage(e) {
     let m; try { m = JSON.parse(e.nativeEvent.data); } catch { return; }
@@ -368,7 +390,13 @@ export default function App() {
     }
   }
   function solveCap() {
-    return new Promise((resolve, reject) => { capResolve.current = resolve; capReject.current = reject; setCapVisible(true); });
+    return new Promise((resolve, reject) => {
+      capResolve.current = resolve; capReject.current = reject;
+      // If the bridge already reported a Cap auto-solve failure for this step,
+      // go straight to the manual widget (the bridge page has no live widget).
+      if (capAutoFailed.current) { capAutoFailed.current = false; setCapVisible(true); return; }
+      setCapVisible(true);
+    });
   }
   function cancelCap() {
     const rj = capReject.current;
